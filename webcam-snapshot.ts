@@ -469,8 +469,6 @@ Available endpoints:
    /youtube-snapshot/redirect?url=YOUR_YOUTUBE_URL&format=jpg
 
    Examples:
-   /youtube-snapshot?url=https://www.youtube.com/watch?v=EqeMbj6I5r0
-   /youtube-snapshot?url=https://www.youtube.com/watch?v=LErLYhpJOZY
    /youtube-snapshot?url=https://www.youtube.com/watch?v=u4UZ4UvZXrg
    /youtube-snapshot?url=https://www.youtube.com/watch?v=ydYDqZQpim8
   </pre>
