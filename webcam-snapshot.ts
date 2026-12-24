@@ -1,7 +1,8 @@
 /// <reference lib="dom" />
 
-import { join } from "std/path/mod.ts";
+import { join } from "@std/path";
 import { handleYouTubeSnapshot } from "./youtube-snapshot.ts";
+import { GIF_CONFIG, gifFilterComplex } from "./gif-config.ts";
 
 interface Console {
     log(...data: unknown[]): void;
@@ -11,7 +12,100 @@ interface Console {
 // Configure environment variables
 const PORT = parseInt(Deno.env.get("PORT") || "3000");
 const PUBLIC_URL = Deno.env.get("PUBLIC_URL") || `http://localhost:${PORT}`;
+
+// CORS: Allow any yayproject.com domain (including subdomains)
+export function getAllowedOrigin(request: Request): string | null {
+    const origin = request.headers.get("Origin");
+    if (!origin) return null;
+    try {
+        const url = new URL(origin);
+        if (url.hostname === "yayproject.com" || url.hostname.endsWith(".yayproject.com")) {
+            return origin;
+        }
+    } catch {
+        // Invalid origin URL
+    }
+    return null;
+}
+
+export function corsHeaders(request: Request): Record<string, string> {
+    const allowedOrigin = getAllowedOrigin(request);
+    if (!allowedOrigin) return {};
+    return {
+        "Access-Control-Allow-Origin": allowedOrigin,
+        "Access-Control-Allow-Methods": "GET, OPTIONS",
+        "Access-Control-Allow-Headers": "Content-Type",
+        "Vary": "Origin",
+    };
+}
+
+export function addCorsHeaders(response: Response, request: Request): Response {
+    const headers = corsHeaders(request);
+    if (Object.keys(headers).length === 0) return response;
+    const newHeaders = new Headers(response.headers);
+    for (const [key, value] of Object.entries(headers)) {
+        newHeaders.set(key, value);
+    }
+    return new Response(response.body, {
+        status: response.status,
+        statusText: response.statusText,
+        headers: newHeaders,
+    });
+}
+
 const SNAPSHOTS_DIR = "snapshots";
+const MIN_JPEG_WIDTH = 16;
+const MAX_JPEG_WIDTH = 1920;
+
+/**
+ * Read the requested JPEG width. `w` and `scale` remain supported as aliases
+ * for clients that already send them. An omitted width preserves the source
+ * resolution.
+ */
+export function getJpegWidth(url: URL): number | null | undefined {
+    const value = url.searchParams.get("width") ??
+        url.searchParams.get("w") ??
+        url.searchParams.get("scale");
+
+    if (value === null) return undefined;
+    if (!/^\d+$/.test(value)) return null;
+
+    const width = Number(value);
+    if (width < MIN_JPEG_WIDTH || width > MAX_JPEG_WIDTH) return null;
+    return width;
+}
+
+export function jpegScaleFilter(width: number): string {
+    return `scale=${width}:-2`;
+}
+
+export function buildJpegFfmpegArgs(inputPath: string, outputPath: string, jpegWidth?: number): string[] {
+    const args = [
+        '-loglevel', 'info',
+        '-i', inputPath
+    ];
+    if (jpegWidth !== undefined) {
+        args.push('-vf', jpegScaleFilter(jpegWidth));
+    }
+    args.push(
+        '-vframes', '1',
+        '-f', 'image2',
+        '-y',
+        outputPath
+    );
+    return args;
+}
+
+export function createImageResponse(file: Uint8Array<ArrayBuffer>, filename: string): Response {
+    const contentType = filename.endsWith('.gif') ? 'image/gif' : 'image/jpeg';
+    return new Response(file, {
+        headers: {
+            'Content-Type': contentType,
+            'Content-Length': String(file.byteLength)
+        }
+    });
+}
+
 // Get current working directory
 const CURRENT_DIR = Deno.cwd();
 // Create absolute path for snapshots
@@ -27,7 +121,7 @@ try {
 }
 
 // Function to take snapshot from video stream
-async function takeSnapshot(videoSrc: string): Promise<{jpgFilename: string, gifFilename: string}> {
+async function takeSnapshot(videoSrc: string, jpegWidth?: number): Promise<{jpgFilename: string, gifFilename: string}> {
     console.log('Loading video stream...', videoSrc);
     
     // Create timestamp for filenames
@@ -39,72 +133,102 @@ async function takeSnapshot(videoSrc: string): Promise<{jpgFilename: string, gif
     const jpgPath = join(SNAPSHOTS_PATH, jpgFilename);
     const gifPath = join(SNAPSHOTS_PATH, gifFilename);
     
+    // Temp file for capturing video segment from HLS stream
+    const tempVideoPath = join(SNAPSHOTS_PATH, `temp-${timestamp}.ts`);
+
     try {
-        // Try direct HLS stream capture for JPG
-        console.log('Capturing JPG directly from stream');
-        const jpgFfmpeg = new Deno.Command('ffmpeg', {
+        // Step 1: Capture video segment from HLS stream to a temp file
+        console.log(`Downloading ${GIF_CONFIG.duration}s video segment from stream...`);
+        const captureFfmpeg = new Deno.Command('ffmpeg', {
             args: [
-                '-loglevel', 'warning',
+                '-loglevel', 'info',
                 '-timeout', '30000000',  // 30 second timeout for connection
                 '-i', videoSrc,          // Use HLS URL directly
-                '-vframes', '1',         // Get just one frame
-                '-f', 'image2',
+                '-t', String(GIF_CONFIG.duration),
+                '-c', 'copy',            // Copy codec, no re-encoding
                 '-y',
-                jpgPath
+                tempVideoPath
             ],
             stderr: "piped"
         });
-        
-        const jpgResult = await jpgFfmpeg.output();
-        if (!jpgResult.success) {
-            const jpgError = new TextDecoder().decode(jpgResult.stderr);
-            console.error('FFmpeg JPG Error:', jpgError);
-            throw new Error('Failed to capture JPG snapshot');
+
+        const captureResult = await captureFfmpeg.output();
+        const captureStderr = new TextDecoder().decode(captureResult.stderr);
+        if (!captureResult.success) {
+            console.error('FFmpeg capture error:', captureStderr);
+            throw new Error('Failed to capture video segment from stream');
         }
-        
-        // Try direct HLS stream capture for GIF
-        console.log('Capturing GIF directly from stream');
+        console.log('Video segment captured successfully');
+
+        // Step 2: Extract JPG from the temp file
+        console.log('Extracting JPG from captured segment...');
+        const jpgFfmpeg = new Deno.Command('ffmpeg', {
+            args: buildJpegFfmpegArgs(tempVideoPath, jpgPath, jpegWidth),
+            stderr: "piped"
+        });
+
+        // Step 3: Generate palette-optimized GIF from the temp file
+        console.log('Generating palette-optimized GIF...');
         const gifFfmpeg = new Deno.Command('ffmpeg', {
             args: [
-                '-loglevel', 'warning',
-                '-timeout', '30000000',   // 30 second timeout
-                '-i', videoSrc,           // Use HLS URL directly
-                '-t', '1',                // Get 1 second of video
-                '-vf', 'fps=10,scale=320:-1:flags=lanczos',
+                '-loglevel', 'info',
+                '-i', tempVideoPath,
+                '-filter_complex', gifFilterComplex(),
                 '-y',
                 gifPath
             ],
             stderr: "piped"
         });
-        
-        const gifResult = await gifFfmpeg.output();
+
+        // Run JPG and GIF extraction in parallel (both read from local file)
+        const [jpgResult, gifResult] = await Promise.all([
+            jpgFfmpeg.output(),
+            gifFfmpeg.output()
+        ]);
+
+        if (!jpgResult.success) {
+            const jpgError = new TextDecoder().decode(jpgResult.stderr);
+            console.error('FFmpeg JPG error:', jpgError);
+            throw new Error('Failed to extract JPG snapshot');
+        }
+
         if (!gifResult.success) {
             const gifError = new TextDecoder().decode(gifResult.stderr);
-            console.error('FFmpeg GIF Error:', gifError);
-            throw new Error('Failed to capture GIF snapshot');
+            console.error('FFmpeg GIF error:', gifError);
+            throw new Error('Failed to generate GIF snapshot');
         }
-        
+
+        console.log('JPG and GIF created successfully');
         return { jpgFilename, gifFilename };
     } catch (error: unknown) {
         if (error instanceof Error) {
             throw new Error(`Failed to process video: ${error.message}`);
         }
         throw new Error('Failed to process video: Unknown error');
+    } finally {
+        // Clean up temp video file
+        try { await Deno.remove(tempVideoPath); } catch { /* ignore */ }
     }
 }
 
 // Function to extract frames directly from the input file
-async function extractFramesDirectly(videoPath: string, jpgPath: string, gifPath: string): Promise<void> {
+async function extractFramesDirectly(videoPath: string, jpgPath: string, gifPath: string, jpegWidth?: number): Promise<void> {
     // Extract JPG directly
+    const jpgArgs = [
+        '-f', 'mpegts',
+        '-i', videoPath
+    ];
+    if (jpegWidth !== undefined) {
+        jpgArgs.push('-vf', jpegScaleFilter(jpegWidth));
+    }
+    jpgArgs.push(
+        '-vframes', '1',
+        '-f', 'image2',
+        '-y',
+        jpgPath
+    );
     const jpgExtract = new Deno.Command('ffmpeg', {
-        args: [
-            '-f', 'mpegts',
-            '-i', videoPath,
-            '-vframes', '1',
-            '-f', 'image2',
-            '-y',
-            jpgPath
-        ],
+        args: jpgArgs,
         stderr: "piped"
     });
     
@@ -120,8 +244,8 @@ async function extractFramesDirectly(videoPath: string, jpgPath: string, gifPath
         args: [
             '-f', 'mpegts',
             '-i', videoPath,
-            '-t', '1',
-            '-vf', 'fps=10,scale=320:-1:flags=lanczos',
+            '-t', String(GIF_CONFIG.duration),
+            '-filter_complex', gifFilterComplex(),
             '-y',
             gifPath
         ],
@@ -137,7 +261,7 @@ async function extractFramesDirectly(videoPath: string, jpgPath: string, gifPath
 }
 
 // Clean up old snapshots (keep last 100)
-export async function cleanupOldSnapshots() {
+async function cleanupOldSnapshots() {
     try {
         const files = [];
         for await (const entry of Deno.readDir(SNAPSHOTS_PATH)) {
@@ -158,79 +282,134 @@ export async function cleanupOldSnapshots() {
     }
 }
 
-// HTTP request handler (exported for testability)
-export async function handleWebcamRequest(request: Request): Promise<Response> {
+// Get recent snapshot pairs (jpg + gif) from both snapshot directories
+async function getRecentSnapshots(): Promise<{jpgUrl: string, gifUrl: string, name: string}[]> {
+    const jpgs = new Map<string, string>(); // base name -> jpg url
+    const gifs = new Map<string, string>(); // base name -> gif url
+
+    // Read webcam snapshots
+    try {
+        for await (const entry of Deno.readDir(SNAPSHOTS_PATH)) {
+            if (!entry.isFile || !entry.name.startsWith('snapshot-') || entry.name.startsWith('temp-')) continue;
+            const base = entry.name.replace(/\.(jpg|gif)$/, '');
+            if (entry.name.endsWith('.jpg')) jpgs.set(base, `/images/${entry.name}`);
+            if (entry.name.endsWith('.gif')) gifs.set(base, `/images/${entry.name}`);
+        }
+    } catch { /* directory may not exist */ }
+
+    // Read YouTube snapshots
+    try {
+        for await (const entry of Deno.readDir('youtube-snapshots')) {
+            if (!entry.isFile || !entry.name.startsWith('youtube-') || entry.name.startsWith('temp')) continue;
+            const base = entry.name.replace(/\.(jpg|gif)$/, '');
+            if (entry.name.endsWith('.jpg')) jpgs.set(base, `/youtube-snapshot/images/${entry.name}`);
+            if (entry.name.endsWith('.gif')) gifs.set(base, `/youtube-snapshot/images/${entry.name}`);
+        }
+    } catch { /* directory may not exist */ }
+
+    // Pair up jpgs with their gifs, sorted newest first
+    const pairs: {jpgUrl: string, gifUrl: string, name: string}[] = [];
+    for (const [base, jpgUrl] of jpgs) {
+        const gifUrl = gifs.get(base);
+        if (gifUrl) pairs.push({ jpgUrl, gifUrl, name: base });
+    }
+    pairs.sort((a, b) => b.name.localeCompare(a.name));
+    return pairs.slice(0, 24);
+}
+
+// Start the HTTP server
+Deno.serve({ port: PORT }, async (request: Request) => {
     const url = new URL(request.url);
+
+    // Handle CORS preflight requests
+    if (request.method === "OPTIONS") {
+        const headers = corsHeaders(request);
+        if (Object.keys(headers).length > 0) {
+            return new Response(null, { status: 204, headers });
+        }
+        return new Response(null, { status: 204 });
+    }
 
     // Handle YouTube snapshot requests
     if (url.pathname.startsWith('/youtube-snapshot')) {
-        return handleYouTubeSnapshot(request);
+        const response = await handleYouTubeSnapshot(request);
+        return addCorsHeaders(response, request);
     }
-
+    
     // Add new redirect endpoint
     if (url.pathname === '/redirect') {
         const videoSrc = url.searchParams.get('url');
         const format = url.searchParams.get('format')?.toLowerCase() || 'jpg';
+        const jpegWidth = getJpegWidth(url);
 
         if (!videoSrc) {
-            return new Response('Missing url parameter', { status: 400 });
+            return addCorsHeaders(new Response('Missing url parameter', { status: 400 }), request);
         }
 
         if (format !== 'jpg' && format !== 'gif') {
-            return new Response('Format must be either jpg or gif', { status: 400 });
+            return addCorsHeaders(new Response('Format must be either jpg or gif', { status: 400 }), request);
+        }
+
+        if (jpegWidth === null) {
+            return addCorsHeaders(new Response('Width must be an integer between 16 and 1920', { status: 400 }), request);
         }
 
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc);
+            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth);
             const redirectUrl = `/images/${format === 'jpg' ? jpgFilename : gifFilename}`;
 
-            return new Response(null, {
+            return addCorsHeaders(new Response(null, {
                 status: 302,
                 headers: { 'Location': redirectUrl }
-            });
+            }), request);
         } catch (error: unknown) {
             if (error instanceof Error) {
-                return new Response(JSON.stringify({ error: error.message }), {
+                return addCorsHeaders(new Response(JSON.stringify({ error: error.message }), {
                     status: 500,
                     headers: { 'Content-Type': 'application/json' }
-                });
+                }), request);
             }
-            return new Response(JSON.stringify({ error: 'Unknown error' }), {
+            return addCorsHeaders(new Response(JSON.stringify({ error: 'Unknown error' }), {
                 status: 500,
                 headers: { 'Content-Type': 'application/json' }
-            });
+            }), request);
         }
     }
 
     // Handle snapshot requests
     if (url.pathname === '/snapshot') {
         const videoSrc = url.searchParams.get('url');
+        const jpegWidth = getJpegWidth(url);
 
         if (!videoSrc) {
-            return new Response('Missing url parameter', { status: 400 });
+            return addCorsHeaders(new Response('Missing url parameter', { status: 400 }), request);
+        }
+
+        if (jpegWidth === null) {
+            return addCorsHeaders(new Response('Width must be an integer between 16 and 1920', { status: 400 }), request);
         }
 
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc);
+            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth);
             const jpgUrl = `${PUBLIC_URL}/images/${jpgFilename}`;
             const gifUrl = `${PUBLIC_URL}/images/${gifFilename}`;
-            return new Response(JSON.stringify({
+            return addCorsHeaders(new Response(JSON.stringify({
                 jpgUrl,
                 gifUrl
             }), {
                 headers: { 'Content-Type': 'application/json' }
-            });
+            }), request);
         } catch (error: unknown) {
             if (error instanceof Error) {
-                return new Response(JSON.stringify({ error: error.message }), {
+                return addCorsHeaders(new Response(JSON.stringify({ error: error.message }), {
                     status: 500,
                     headers: { 'Content-Type': 'application/json' }
-                });
+                }), request);
             }
-            return new Response(JSON.stringify({ error: 'Unknown error' }), {
+            return addCorsHeaders(new Response(JSON.stringify({ error: 'Unknown error' }), {
                 status: 500,
                 headers: { 'Content-Type': 'application/json' }
-            });
+            }), request);
         }
     }
 
@@ -239,36 +418,80 @@ export async function handleWebcamRequest(request: Request): Promise<Response> {
         const filename = url.pathname.replace('/images/', '');
         try {
             const file = await Deno.readFile(join(SNAPSHOTS_PATH, filename));
-            const contentType = filename.endsWith('.gif') ? 'image/gif' : 'image/jpeg';
-            return new Response(file, {
-                headers: { 'Content-Type': contentType }
-            });
+            return addCorsHeaders(createImageResponse(file, filename), request);
         } catch (error) {
-            return new Response('Image not found', { status: 404 });
+            return addCorsHeaders(new Response('Image not found', { status: 404 }), request);
         }
     }
 
-    // Default route
-    return new Response(
-        'Webcam Snapshot Service\n\n' +
-        'Available endpoints:\n\n' +
-        '1. Webcam Snapshots:\n' +
-        '   /snapshot?url=YOUR_WEBCAM_URL\n' +
-        '   /redirect?url=YOUR_WEBCAM_URL&format=jpg\n\n' +
-        '   /snapshot?url=https://camsecure.co/HLS/swanagecamlifeboat.m3u8\n\n' +
-        '2. YouTube Snapshots:\n' +
-        '   /youtube-snapshot?url=YOUR_YOUTUBE_URL\n' +
-        '   /youtube-snapshot/redirect?url=YOUR_YOUTUBE_URL&format=jpg\n',
-        {
-            headers: { 'Content-Type': 'text/plain' }
-        }
-    );
-}
+    // Default route - HTML homepage with recent snapshots
+    const snapshots = await getRecentSnapshots();
+    const tiles = snapshots.map(s =>
+        `<div class="tile"><img src="${s.jpgUrl}" loading="lazy" alt="${s.name}" data-gif="${s.gifUrl}"></div>`
+    ).join('');
 
-// Start the HTTP server
-if (import.meta.main) {
-    Deno.serve({ port: PORT }, handleWebcamRequest);
-    // Run cleanup every hour
-    setInterval(cleanupOldSnapshots, 60 * 60 * 1000);
-    console.log(`Server running on port ${PORT}`);
-}
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Webcam Snapshot Service</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: monospace; background: #000; color: #fff; }
+  .info { padding: 2rem; }
+  .info h1 { margin-bottom: 1rem; }
+  .info pre { white-space: pre-wrap; line-height: 1.6; opacity: 0.8; }
+  .grid { display: flex; flex-wrap: wrap; }
+  .tile { width: 25%; }
+  .tile img { display: block; width: 100%; height: auto; }
+  @media (max-width: 800px) { .tile { width: 50%; } }
+</style>
+</head>
+<body>
+<div class="info">
+  <h1>Webcam Snapshot Service</h1>
+  <pre>
+Available endpoints:
+
+1. Webcam Snapshots:
+   /snapshot?url=YOUR_WEBCAM_URL&width=320
+   /redirect?url=YOUR_WEBCAM_URL&format=jpg&width=320
+
+   Examples:
+   /snapshot?url=https://camsecure.co/HLS/swanagecamlifeboat.m3u8
+   /snapshot?url=https://camsecure.co/HLS/leicesterair.m3u8
+   /snapshot?url=https://camsecure.co/HLS/swanage.m3u8
+   /snapshot?url=https://camsecure.co/HLS/salterns.m3u8
+
+2. YouTube Snapshots:
+   /youtube-snapshot?url=YOUR_YOUTUBE_URL
+   /youtube-snapshot/redirect?url=YOUR_YOUTUBE_URL&format=jpg
+
+   Examples:
+   /youtube-snapshot?url=https://www.youtube.com/watch?v=u4UZ4UvZXrg
+   /youtube-snapshot?url=https://www.youtube.com/watch?v=ydYDqZQpim8
+  </pre>
+</div>
+${snapshots.length > 0 ? `<div class="grid">${tiles}</div>` : ''}
+<script>
+document.querySelectorAll('.tile').forEach(tile => {
+  const img = tile.querySelector('img');
+  const jpgSrc = img.src;
+  const gifSrc = img.dataset.gif;
+  tile.addEventListener('mouseenter', () => { img.src = gifSrc; });
+  tile.addEventListener('mouseleave', () => { img.src = jpgSrc; });
+});
+</script>
+</body>
+</html>`;
+
+    return addCorsHeaders(new Response(html, {
+        headers: { 'Content-Type': 'text/html' }
+    }), request);
+});
+
+// Run cleanup every hour
+setInterval(cleanupOldSnapshots, 60 * 60 * 1000);
+
+console.log(`Server running on port ${PORT}`);

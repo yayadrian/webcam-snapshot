@@ -1,6 +1,7 @@
 /// <reference lib="dom" />
 
-import { join } from "std/path/mod.ts";
+import { join } from "@std/path";
+import { GIF_CONFIG, gifFilterComplex, gifScaleFilter } from "./gif-config.ts";
 
 interface Console {
     log(...data: unknown[]): void;
@@ -11,6 +12,7 @@ interface Console {
 const PORT = parseInt(Deno.env.get("PORT") || "3000");
 const PUBLIC_URL = Deno.env.get("PUBLIC_URL") || `http://localhost:${PORT}`;
 const SNAPSHOTS_DIR = "youtube-snapshots";
+const YT_COOKIES_FILE = Deno.env.get("YT_COOKIES_FILE") || "";
 
 // Ensure snapshots directory exists
 try {
@@ -47,117 +49,139 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
     // Create timestamp for filenames
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     
-    // Try the thumbnail method first as it's more reliable
+    // Use yt-dlp video download for live/recent snapshots and animated GIFs
+    const tempVideoFilename = join(SNAPSHOTS_DIR, `temp_segment-${timestamp}.mp4`);
+    const jpgFilename = `youtube-${videoId}-${timestamp}.jpg`;
+    const gifFilename = `youtube-${videoId}-${timestamp}.gif`;
+
     try {
-        console.log('Using direct thumbnail method first');
-        return await getYouTubeThumbnail(videoId, timestamp);
-    } catch (thumbnailError) {
-        console.error('Thumbnail method failed, falling back to video download:', thumbnailError);
-        
-        // Fall back to video download method if thumbnail fails
-        const tempVideoFilename = join(SNAPSHOTS_DIR, `temp_segment-${timestamp}.mp4`);
-        const jpgFilename = `youtube-${videoId}-${timestamp}.jpg`;
-        const gifFilename = `youtube-${videoId}-${timestamp}.gif`;
+        // Use yt-dlp to download a short segment of the video
+        console.log('Downloading video segment using yt-dlp');
+        const ytdlpArgs = [
+            '--format', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best',
+            '--output', tempVideoFilename,
+            '--downloader', 'ffmpeg',
+            '--downloader-args', `ffmpeg:-t ${GIF_CONFIG.duration + 2}`,
+            '--force-overwrites',
+            '--ignore-no-formats-error',
+            '--ignore-errors',
+            '--retries', '3',
+            '--fragment-retries', '3',
+            '--socket-timeout', '15',
+            '--extractor-args', 'youtube:player_client=web_creator,mediaconnect',
+            '--user-agent', 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        ];
 
-        try {
-            // Use yt-dlp to download a short segment of the video
-            console.log('Downloading video segment using yt-dlp');
-            const ytdlp = new Deno.Command('yt-dlp', {
-                args: [
-                    '--format', 'bestvideo[ext=mp4]+bestaudio[ext=m4a]/best[ext=mp4]/best', // Best MP4 format
-                    '--output', tempVideoFilename,
-                    '--live-from-start', // For live streams, start from beginning of available segment
-                    '--downloader', 'ffmpeg', // Use ffmpeg as the downloader for live streams
-                    '--downloader-args', 'ffmpeg:-ss 0 -t 3', // Only get 3 seconds from start of available segment
-                    '--force-overwrites',
-                    '--ignore-no-formats-error',
-                    '--ignore-errors',
-                    '--retries', '3',                     // Reduce retry attempts from default 10 to 3
-                    '--fragment-retries', '3',            // Reduce fragment retry attempts to 3
-                    videoUrl
-                ],
-                stderr: "piped",
-                stdout: "piped"
-            });
-            
-            const ytdlpResult = await ytdlp.output();
-            const ytdlpOutput = new TextDecoder().decode(ytdlpResult.stdout);
-            const ytdlpError = new TextDecoder().decode(ytdlpResult.stderr);
-            
-            // Check if file exists and has content
-            let fileExists = false;
+        // Add cookies file if configured
+        if (YT_COOKIES_FILE) {
             try {
-                const fileInfo = await Deno.stat(tempVideoFilename);
-                fileExists = fileInfo.size > 0;
-            } catch (e) {
-                fileExists = false;
-            }
-            
-            if (!ytdlpResult.success || !fileExists) {
-                console.error('yt-dlp Error:', ytdlpError);
-                console.log('yt-dlp Output:', ytdlpOutput);
-                throw new Error('Failed to download video segment');
-            }
-            
-            // Extract last frame as JPG using FFmpeg
-            const ffmpegJpgSnapshot = new Deno.Command('ffmpeg', {
-                args: [
-                    '-i', tempVideoFilename,
-                    '-sseof', '-0.1',         // Seek to 0.1 seconds before the end
-                    '-vframes', '1',
-                    '-f', 'image2',
-                    '-y',
-                    join(SNAPSHOTS_DIR, jpgFilename)
-                ],
-                stderr: "piped"
-            });
-
-            // Create a 1-second GIF starting from near the end
-            const ffmpegGifSnapshot = new Deno.Command('ffmpeg', {
-                args: [
-                    '-i', tempVideoFilename,
-                    '-sseof', '-1.0',         // Start 1 second before the end
-                    '-t', '1',                // Get 1 second of video (or whatever is available)
-                    '-vf', 'fps=10,scale=320:-1:flags=lanczos',
-                    '-y',
-                    join(SNAPSHOTS_DIR, gifFilename)
-                ],
-                stderr: "piped"
-            });
-
-            const [jpgResult, gifResult] = await Promise.all([
-                ffmpegJpgSnapshot.output(),
-                ffmpegGifSnapshot.output()
-            ]);
-            
-            if (!jpgResult.success || !gifResult.success) {
-                // Log FFmpeg errors for debugging
-                const jpgError = new TextDecoder().decode(jpgResult.stderr);
-                const gifError = new TextDecoder().decode(gifResult.stderr);
-                console.error('FFmpeg JPG Error:', jpgError);
-                console.error('FFmpeg GIF Error:', gifError);
-                throw new Error('Failed to create snapshots');
-            }
-            
-            return { jpgFilename, gifFilename };
-        } catch (videoError) {
-            console.error('Video download method also failed:', videoError);
-            throw new Error('All snapshot methods failed');
-        } finally {
-            // Clean up temporary file
-            try {
-                await Deno.remove(tempVideoFilename).catch(() => {
-                    // Ignore errors from file not existing
-                });
+                const stat = await Deno.stat(YT_COOKIES_FILE);
+                if (stat.isFile) {
+                    ytdlpArgs.push('--cookies', YT_COOKIES_FILE);
+                    console.log('Using cookies file:', YT_COOKIES_FILE);
+                } else {
+                    console.warn('Cookies path is not a file, skipping --cookies:', YT_COOKIES_FILE);
+                }
             } catch (error) {
-                console.error('Failed to remove temporary file:', error);
+                if (error instanceof Deno.errors.NotFound) {
+                    console.warn('Cookies file not found:', YT_COOKIES_FILE);
+                } else if (error instanceof Deno.errors.PermissionDenied) {
+                    console.warn('Cookies file is not readable due to permission issues:', YT_COOKIES_FILE);
+                } else {
+                    console.warn('Failed to access cookies file:', YT_COOKIES_FILE, error);
+                }
             }
+        }
+
+        ytdlpArgs.push(videoUrl);
+
+        const ytdlp = new Deno.Command('yt-dlp', {
+            args: ytdlpArgs,
+            stderr: "piped",
+            stdout: "piped"
+        });
+
+        const ytdlpResult = await ytdlp.output();
+        const ytdlpOutput = new TextDecoder().decode(ytdlpResult.stdout);
+        const ytdlpError = new TextDecoder().decode(ytdlpResult.stderr);
+
+        // Check if file exists and has content
+        let fileExists = false;
+        try {
+            const fileInfo = await Deno.stat(tempVideoFilename);
+            fileExists = fileInfo.size > 0;
+        } catch (_e) {
+            fileExists = false;
+        }
+
+        if (!ytdlpResult.success || !fileExists) {
+            console.error('yt-dlp Error:', ytdlpError);
+            console.log('yt-dlp Output:', ytdlpOutput);
+            throw new Error('Failed to download video segment');
+        }
+
+        // Extract last frame as JPG using FFmpeg
+        const ffmpegJpgSnapshot = new Deno.Command('ffmpeg', {
+            args: [
+                '-sseof', '-0.1',
+                '-i', tempVideoFilename,
+                '-vframes', '1',
+                '-f', 'image2',
+                '-y',
+                join(SNAPSHOTS_DIR, jpgFilename)
+            ],
+            stderr: "piped"
+        });
+
+        // Create animated GIF from the end of the downloaded segment
+        const ffmpegGifSnapshot = new Deno.Command('ffmpeg', {
+            args: [
+                '-sseof', `-${GIF_CONFIG.duration}.0`,
+                '-i', tempVideoFilename,
+                '-t', String(GIF_CONFIG.duration),
+                '-filter_complex', gifFilterComplex(),
+                '-y',
+                join(SNAPSHOTS_DIR, gifFilename)
+            ],
+            stderr: "piped"
+        });
+
+        const [jpgResult, gifResult] = await Promise.all([
+            ffmpegJpgSnapshot.output(),
+            ffmpegGifSnapshot.output()
+        ]);
+
+        if (!jpgResult.success || !gifResult.success) {
+            const jpgError = new TextDecoder().decode(jpgResult.stderr);
+            const gifError = new TextDecoder().decode(gifResult.stderr);
+            console.error('FFmpeg JPG Error:', jpgError);
+            console.error('FFmpeg GIF Error:', gifError);
+            throw new Error('Failed to create snapshots');
+        }
+
+        return { jpgFilename, gifFilename };
+    } catch (videoError) {
+        console.error('Video download failed, falling back to thumbnail:', videoError);
+
+        // Fall back to thumbnail method if video download fails
+        try {
+            return await getYouTubeThumbnail(videoId, timestamp);
+        } catch (thumbnailError) {
+            console.error('Thumbnail fallback also failed:', thumbnailError);
+            throw new Error('All snapshot methods failed');
+        }
+    } finally {
+        // Clean up temporary file
+        try {
+            await Deno.remove(tempVideoFilename).catch(() => {});
+        } catch (_error) {
+            // Ignore cleanup errors
         }
     }
 }
 
-// Function to get YouTube thumbnail as fallback
-async function getYouTubeThumbnail(videoId: string, timestamp: string): Promise<{jpgFilename: string, gifFilename: string}> {
+// Function to get YouTube thumbnail as fallback (exported for testing)
+export async function getYouTubeThumbnail(videoId: string, timestamp: string): Promise<{jpgFilename: string, gifFilename: string}> {
     // Use live thumbnail URL which updates more frequently
     const thumbnailUrl = `https://img.youtube.com/vi/${videoId}/live.jpg`;
     const fallbackThumbnailUrl = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
@@ -166,37 +190,51 @@ async function getYouTubeThumbnail(videoId: string, timestamp: string): Promise<
     const jpgFilename = `youtube-${videoId}-${timestamp}.jpg`;
     const gifFilename = `youtube-${videoId}-${timestamp}.gif`;
     
-    // Try to download the thumbnail
-    let response;
-    try {
-        // Try live thumbnail first
-        response = await fetch(thumbnailUrl);
-        if (!response.ok) {
-            console.log('Live thumbnail not available, trying maxresdefault');
-            response = await fetch(fallbackThumbnailUrl);
-            
+    // Try to download the thumbnail.
+    // YouTube's live.jpg and maxresdefault.jpg return HTTP 200 with a tiny default
+    // placeholder (~1-2KB) when the real thumbnail doesn't exist. hqdefault.jpg
+    // always exists but can be legitimately small, so we skip the size check for it.
+    const MIN_THUMBNAIL_SIZE = 5000;
+    let imageData: Uint8Array | null = null;
+
+    const thumbnailUrls = [
+        { url: thumbnailUrl, label: 'live', checkSize: true },
+        { url: fallbackThumbnailUrl, label: 'maxresdefault', checkSize: true },
+        { url: finalFallbackUrl, label: 'hqdefault', checkSize: false },
+    ];
+
+    for (const { url: thumbUrl, label, checkSize } of thumbnailUrls) {
+        try {
+            const response = await fetch(thumbUrl);
             if (!response.ok) {
-                console.log('Maxres thumbnail not available, trying hqdefault');
-                response = await fetch(finalFallbackUrl);
-                
-                if (!response.ok) {
-                    throw new Error('Failed to download any thumbnail');
-                }
+                console.log(`${label} thumbnail returned HTTP ${response.status}, skipping`);
+                continue;
             }
+            const data = new Uint8Array(await response.arrayBuffer());
+            if (checkSize && data.length < MIN_THUMBNAIL_SIZE) {
+                console.log(`${label} thumbnail too small (${data.length} bytes), likely a placeholder`);
+                continue;
+            }
+            console.log(`Using ${label} thumbnail (${data.length} bytes)`);
+            imageData = data;
+            break;
+        } catch (e) {
+            console.log(`${label} thumbnail fetch failed:`, e instanceof Error ? e.message : String(e));
         }
-    } catch (error) {
-        throw new Error(`Failed to fetch YouTube thumbnail: ${error instanceof Error ? error.message : String(error)}`);
+    }
+
+    if (!imageData) {
+        throw new Error('Failed to download any valid thumbnail');
     }
     
     // Write the downloaded thumbnail as JPG
-    const imageData = new Uint8Array(await response.arrayBuffer());
     await Deno.writeFile(join(SNAPSHOTS_DIR, jpgFilename), imageData);
     
     // Create a simple static GIF from the JPG
     const ffmpegStaticGif = new Deno.Command('ffmpeg', {
         args: [
             '-i', join(SNAPSHOTS_DIR, jpgFilename),
-            '-vf', 'scale=320:-1:flags=lanczos',
+            '-vf', gifScaleFilter(),
             '-y',
             join(SNAPSHOTS_DIR, gifFilename)
         ],
@@ -214,7 +252,7 @@ async function getYouTubeThumbnail(videoId: string, timestamp: string): Promise<
 }
 
 // Clean up old snapshots (keep last 100)
-export async function cleanupOldSnapshots() {
+async function cleanupOldSnapshots() {
     try {
         const files = [];
         for await (const entry of Deno.readDir(SNAPSHOTS_DIR)) {
