@@ -54,6 +54,7 @@ export function addCorsHeaders(response: Response, request: Request): Response {
 }
 
 const SNAPSHOTS_DIR = "snapshots";
+const YOUTUBE_SNAPSHOTS_DIR = "youtube-snapshots";
 const MIN_JPEG_WIDTH = 16;
 const MAX_JPEG_WIDTH = 1920;
 
@@ -274,7 +275,7 @@ export async function cleanupOldSnapshots(snapshotsPath: string = SNAPSHOTS_PATH
 }
 
 // Get recent snapshot pairs (jpg + gif) from both snapshot directories
-async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH): Promise<{jpgUrl: string, gifUrl: string, name: string}[]> {
+async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH, youtubeSnapshotsDir: string = YOUTUBE_SNAPSHOTS_DIR): Promise<{jpgUrl: string, gifUrl: string, name: string}[]> {
     const jpgs = new Map<string, string>(); // base name -> jpg url
     const gifs = new Map<string, string>(); // base name -> gif url
 
@@ -290,7 +291,7 @@ async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH): Promi
 
     // Read YouTube snapshots
     try {
-        for await (const entry of Deno.readDir('youtube-snapshots')) {
+        for await (const entry of Deno.readDir(youtubeSnapshotsDir)) {
             if (!entry.isFile || !entry.name.startsWith('youtube-') || entry.name.startsWith('temp')) continue;
             const base = entry.name.replace(/\.(jpg|gif)$/, '');
             if (entry.name.endsWith('.jpg')) jpgs.set(base, `/youtube-snapshot/images/${entry.name}`);
@@ -310,7 +311,11 @@ async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH): Promi
 
 // The HTTP request handler. Exported so tests can call it without starting a
 // server; `snapshotsPath` lets them point it at a temporary directory.
-export async function handleWebcamRequest(request: Request, snapshotsPath: string = SNAPSHOTS_PATH): Promise<Response> {
+export async function handleWebcamRequest(
+    request: Request,
+    snapshotsPath: string = SNAPSHOTS_PATH,
+    youtubeSnapshotsDir: string = YOUTUBE_SNAPSHOTS_DIR,
+): Promise<Response> {
     const url = new URL(request.url);
 
     // Handle CORS preflight requests
@@ -324,7 +329,7 @@ export async function handleWebcamRequest(request: Request, snapshotsPath: strin
 
     // Handle YouTube snapshot requests
     if (url.pathname.startsWith('/youtube-snapshot')) {
-        const response = await handleYouTubeSnapshot(request);
+        const response = await handleYouTubeSnapshot(request, youtubeSnapshotsDir);
         return addCorsHeaders(response, request);
     }
     
@@ -417,7 +422,7 @@ export async function handleWebcamRequest(request: Request, snapshotsPath: strin
     }
 
     // Default route - HTML homepage with recent snapshots
-    const snapshots = await getRecentSnapshots(snapshotsPath);
+    const snapshots = await getRecentSnapshots(snapshotsPath, youtubeSnapshotsDir);
     const tiles = snapshots.map(s =>
         `<div class="tile"><img src="${s.jpgUrl}" loading="lazy" alt="${s.name}" data-gif="${s.gifUrl}"></div>`
     ).join('');

@@ -269,21 +269,28 @@ Deno.test("handler - homepage returns 200 HTML listing recent snapshot pairs", a
     await Deno.writeFile(join(dir, "snapshot-pair.jpg"), new Uint8Array([1]));
     await Deno.writeFile(join(dir, "snapshot-pair.gif"), new Uint8Array([1]));
     await Deno.writeFile(join(dir, "snapshot-jpg-only.jpg"), new Uint8Array([1]));
+    // An isolated YouTube directory too: the homepage lists the newest 24
+    // pairs across both, so real local snapshots could crowd the fixture out.
+    const youtubeDir = join(dir, "youtube");
+    await Deno.mkdir(youtubeDir);
+    await Deno.writeFile(join(youtubeDir, "youtube-abc-pair.jpg"), new Uint8Array([1]));
+    await Deno.writeFile(join(youtubeDir, "youtube-abc-pair.gif"), new Uint8Array([1]));
 
-    const res = await handleWebcamRequest(new Request(`${base}/`), dir);
+    const res = await handleWebcamRequest(new Request(`${base}/`), dir, youtubeDir);
     assertEquals(res.status, 200);
     assertEquals(res.headers.get("Content-Type"), "text/html");
     const html = await res.text();
     assertStringIncludes(html, "<title>Webcam Snapshot Service</title>");
     assertStringIncludes(html, 'src="/images/snapshot-pair.jpg"');
     assertStringIncludes(html, 'data-gif="/images/snapshot-pair.gif"');
+    assertStringIncludes(html, 'src="/youtube-snapshot/images/youtube-abc-pair.jpg"');
     assertEquals(html.includes("snapshot-jpg-only"), false);
   });
 });
 
 Deno.test("handler - unknown paths fall through to the homepage", async () => {
   await withTempDir(async (dir) => {
-    const res = await handleWebcamRequest(new Request(`${base}/no-such-route`), dir);
+    const res = await handleWebcamRequest(new Request(`${base}/no-such-route`), dir, join(dir, "youtube"));
     assertEquals(res.status, 200);
     assertEquals(res.headers.get("Content-Type"), "text/html");
     await res.body?.cancel();
