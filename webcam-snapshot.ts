@@ -1,7 +1,7 @@
 /// <reference lib="dom" />
 
 import { join } from "@std/path";
-import { handleYouTubeSnapshot } from "./youtube-snapshot.ts";
+import { handleYouTubeSnapshot, initYouTubeSnapshots } from "./youtube-snapshot.ts";
 import { GIF_CONFIG, gifFilterComplex } from "./gif-config.ts";
 
 interface Console {
@@ -54,6 +54,7 @@ export function addCorsHeaders(response: Response, request: Request): Response {
 }
 
 const SNAPSHOTS_DIR = "snapshots";
+const YOUTUBE_SNAPSHOTS_DIR = "youtube-snapshots";
 const MIN_JPEG_WIDTH = 16;
 const MAX_JPEG_WIDTH = 1920;
 
@@ -111,17 +112,8 @@ const CURRENT_DIR = Deno.cwd();
 // Create absolute path for snapshots
 const SNAPSHOTS_PATH = join(CURRENT_DIR, SNAPSHOTS_DIR);
 
-// Ensure snapshots directory exists
-try {
-    await Deno.mkdir(SNAPSHOTS_DIR, { recursive: true });
-} catch (error) {
-    if (!(error instanceof Deno.errors.AlreadyExists)) {
-        throw error;
-    }
-}
-
 // Function to take snapshot from video stream
-async function takeSnapshot(videoSrc: string, jpegWidth?: number): Promise<{jpgFilename: string, gifFilename: string}> {
+async function takeSnapshot(videoSrc: string, jpegWidth?: number, snapshotsPath: string = SNAPSHOTS_PATH): Promise<{jpgFilename: string, gifFilename: string}> {
     console.log('Loading video stream...', videoSrc);
     
     // Create timestamp for filenames
@@ -130,11 +122,11 @@ async function takeSnapshot(videoSrc: string, jpegWidth?: number): Promise<{jpgF
     const gifFilename = `snapshot-${timestamp}.gif`;
     
     // Create absolute paths for output files
-    const jpgPath = join(SNAPSHOTS_PATH, jpgFilename);
-    const gifPath = join(SNAPSHOTS_PATH, gifFilename);
+    const jpgPath = join(snapshotsPath, jpgFilename);
+    const gifPath = join(snapshotsPath, gifFilename);
     
     // Temp file for capturing video segment from HLS stream
-    const tempVideoPath = join(SNAPSHOTS_PATH, `temp-${timestamp}.ts`);
+    const tempVideoPath = join(snapshotsPath, `temp-${timestamp}.ts`);
 
     try {
         // Step 1: Capture video segment from HLS stream to a temp file
@@ -261,10 +253,10 @@ async function extractFramesDirectly(videoPath: string, jpgPath: string, gifPath
 }
 
 // Clean up old snapshots (keep last 100)
-async function cleanupOldSnapshots() {
+export async function cleanupOldSnapshots(snapshotsPath: string = SNAPSHOTS_PATH) {
     try {
         const files = [];
-        for await (const entry of Deno.readDir(SNAPSHOTS_PATH)) {
+        for await (const entry of Deno.readDir(snapshotsPath)) {
             if (entry.isFile && entry.name.startsWith('snapshot-')) {
                 files.push(entry.name);
             }
@@ -275,7 +267,7 @@ async function cleanupOldSnapshots() {
         
         // Remove all but the latest 100 files
         for (const file of files.slice(100)) {
-            await Deno.remove(join(SNAPSHOTS_PATH, file));
+            await Deno.remove(join(snapshotsPath, file));
         }
     } catch (error: unknown) {
         console.error('Error cleaning up snapshots:', error);
@@ -283,13 +275,13 @@ async function cleanupOldSnapshots() {
 }
 
 // Get recent snapshot pairs (jpg + gif) from both snapshot directories
-async function getRecentSnapshots(): Promise<{jpgUrl: string, gifUrl: string, name: string}[]> {
+async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH, youtubeSnapshotsDir: string = YOUTUBE_SNAPSHOTS_DIR): Promise<{jpgUrl: string, gifUrl: string, name: string}[]> {
     const jpgs = new Map<string, string>(); // base name -> jpg url
     const gifs = new Map<string, string>(); // base name -> gif url
 
     // Read webcam snapshots
     try {
-        for await (const entry of Deno.readDir(SNAPSHOTS_PATH)) {
+        for await (const entry of Deno.readDir(snapshotsPath)) {
             if (!entry.isFile || !entry.name.startsWith('snapshot-') || entry.name.startsWith('temp-')) continue;
             const base = entry.name.replace(/\.(jpg|gif)$/, '');
             if (entry.name.endsWith('.jpg')) jpgs.set(base, `/images/${entry.name}`);
@@ -299,7 +291,7 @@ async function getRecentSnapshots(): Promise<{jpgUrl: string, gifUrl: string, na
 
     // Read YouTube snapshots
     try {
-        for await (const entry of Deno.readDir('youtube-snapshots')) {
+        for await (const entry of Deno.readDir(youtubeSnapshotsDir)) {
             if (!entry.isFile || !entry.name.startsWith('youtube-') || entry.name.startsWith('temp')) continue;
             const base = entry.name.replace(/\.(jpg|gif)$/, '');
             if (entry.name.endsWith('.jpg')) jpgs.set(base, `/youtube-snapshot/images/${entry.name}`);
@@ -317,8 +309,13 @@ async function getRecentSnapshots(): Promise<{jpgUrl: string, gifUrl: string, na
     return pairs.slice(0, 24);
 }
 
-// Start the HTTP server
-Deno.serve({ port: PORT }, async (request: Request) => {
+// The HTTP request handler. Exported so tests can call it without starting a
+// server; `snapshotsPath` lets them point it at a temporary directory.
+export async function handleWebcamRequest(
+    request: Request,
+    snapshotsPath: string = SNAPSHOTS_PATH,
+    youtubeSnapshotsDir: string = YOUTUBE_SNAPSHOTS_DIR,
+): Promise<Response> {
     const url = new URL(request.url);
 
     // Handle CORS preflight requests
@@ -332,7 +329,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
 
     // Handle YouTube snapshot requests
     if (url.pathname.startsWith('/youtube-snapshot')) {
-        const response = await handleYouTubeSnapshot(request);
+        const response = await handleYouTubeSnapshot(request, youtubeSnapshotsDir);
         return addCorsHeaders(response, request);
     }
     
@@ -355,7 +352,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
         }
 
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth);
+            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth, snapshotsPath);
             const redirectUrl = `/images/${format === 'jpg' ? jpgFilename : gifFilename}`;
 
             return addCorsHeaders(new Response(null, {
@@ -390,7 +387,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
         }
 
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth);
+            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth, snapshotsPath);
             const jpgUrl = `${PUBLIC_URL}/images/${jpgFilename}`;
             const gifUrl = `${PUBLIC_URL}/images/${gifFilename}`;
             return addCorsHeaders(new Response(JSON.stringify({
@@ -417,7 +414,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
     if (url.pathname.startsWith('/images/')) {
         const filename = url.pathname.replace('/images/', '');
         try {
-            const file = await Deno.readFile(join(SNAPSHOTS_PATH, filename));
+            const file = await Deno.readFile(join(snapshotsPath, filename));
             return addCorsHeaders(createImageResponse(file, filename), request);
         } catch (error) {
             return addCorsHeaders(new Response('Image not found', { status: 404 }), request);
@@ -425,7 +422,7 @@ Deno.serve({ port: PORT }, async (request: Request) => {
     }
 
     // Default route - HTML homepage with recent snapshots
-    const snapshots = await getRecentSnapshots();
+    const snapshots = await getRecentSnapshots(snapshotsPath, youtubeSnapshotsDir);
     const tiles = snapshots.map(s =>
         `<div class="tile"><img src="${s.jpgUrl}" loading="lazy" alt="${s.name}" data-gif="${s.gifUrl}"></div>`
     ).join('');
@@ -489,9 +486,29 @@ document.querySelectorAll('.tile').forEach(tile => {
     return addCorsHeaders(new Response(html, {
         headers: { 'Content-Type': 'text/html' }
     }), request);
-});
+}
 
-// Run cleanup every hour
-setInterval(cleanupOldSnapshots, 60 * 60 * 1000);
+// Only create directories, start the server and schedule cleanup when this
+// file is the program being run, so that importing it (as the tests do) has
+// no side effects.
+if (import.meta.main) {
+    // Ensure the YouTube snapshots directory exists and schedule its cleanup
+    await initYouTubeSnapshots();
 
-console.log(`Server running on port ${PORT}`);
+    // Ensure snapshots directory exists
+    try {
+        await Deno.mkdir(SNAPSHOTS_DIR, { recursive: true });
+    } catch (error) {
+        if (!(error instanceof Deno.errors.AlreadyExists)) {
+            throw error;
+        }
+    }
+
+    // Start the HTTP server
+    Deno.serve({ port: PORT }, (request: Request) => handleWebcamRequest(request));
+
+    // Run cleanup every hour
+    setInterval(() => cleanupOldSnapshots(), 60 * 60 * 1000);
+
+    console.log(`Server running on port ${PORT}`);
+}
