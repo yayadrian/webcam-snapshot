@@ -14,15 +14,6 @@ const PUBLIC_URL = Deno.env.get("PUBLIC_URL") || `http://localhost:${PORT}`;
 const SNAPSHOTS_DIR = "youtube-snapshots";
 const YT_COOKIES_FILE = Deno.env.get("YT_COOKIES_FILE") || "";
 
-// Ensure snapshots directory exists
-try {
-    await Deno.mkdir(SNAPSHOTS_DIR, { recursive: true });
-} catch (error) {
-    if (!(error instanceof Deno.errors.AlreadyExists)) {
-        throw error;
-    }
-}
-
 // Function to extract video ID from YouTube URL
 export function extractYouTubeVideoId(url: string): string | null {
     const patterns = [
@@ -38,7 +29,7 @@ export function extractYouTubeVideoId(url: string): string | null {
 }
 
 // Function to take snapshot from YouTube stream
-async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: string, gifFilename: string}> {
+async function takeYouTubeSnapshot(videoUrl: string, snapshotsDir: string = SNAPSHOTS_DIR): Promise<{jpgFilename: string, gifFilename: string}> {
     console.log('Processing YouTube video:', videoUrl);
     
     const videoId = extractYouTubeVideoId(videoUrl);
@@ -50,7 +41,7 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
     
     // Use yt-dlp video download for live/recent snapshots and animated GIFs
-    const tempVideoFilename = join(SNAPSHOTS_DIR, `temp_segment-${timestamp}.mp4`);
+    const tempVideoFilename = join(snapshotsDir, `temp_segment-${timestamp}.mp4`);
     const jpgFilename = `youtube-${videoId}-${timestamp}.jpg`;
     const gifFilename = `youtube-${videoId}-${timestamp}.gif`;
 
@@ -128,7 +119,7 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
                 '-vframes', '1',
                 '-f', 'image2',
                 '-y',
-                join(SNAPSHOTS_DIR, jpgFilename)
+                join(snapshotsDir, jpgFilename)
             ],
             stderr: "piped"
         });
@@ -141,7 +132,7 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
                 '-t', String(GIF_CONFIG.duration),
                 '-filter_complex', gifFilterComplex(),
                 '-y',
-                join(SNAPSHOTS_DIR, gifFilename)
+                join(snapshotsDir, gifFilename)
             ],
             stderr: "piped"
         });
@@ -165,7 +156,7 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
 
         // Fall back to thumbnail method if video download fails
         try {
-            return await getYouTubeThumbnail(videoId, timestamp);
+            return await getYouTubeThumbnail(videoId, timestamp, snapshotsDir);
         } catch (thumbnailError) {
             console.error('Thumbnail fallback also failed:', thumbnailError);
             throw new Error('All snapshot methods failed');
@@ -181,7 +172,7 @@ async function takeYouTubeSnapshot(videoUrl: string): Promise<{jpgFilename: stri
 }
 
 // Function to get YouTube thumbnail as fallback (exported for testing)
-export async function getYouTubeThumbnail(videoId: string, timestamp: string): Promise<{jpgFilename: string, gifFilename: string}> {
+export async function getYouTubeThumbnail(videoId: string, timestamp: string, snapshotsDir: string = SNAPSHOTS_DIR): Promise<{jpgFilename: string, gifFilename: string}> {
     // Use live thumbnail URL which updates more frequently
     const thumbnailUrl = `https://img.youtube.com/vi/${videoId}/live.jpg`;
     const fallbackThumbnailUrl = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
@@ -228,15 +219,15 @@ export async function getYouTubeThumbnail(videoId: string, timestamp: string): P
     }
     
     // Write the downloaded thumbnail as JPG
-    await Deno.writeFile(join(SNAPSHOTS_DIR, jpgFilename), imageData);
+    await Deno.writeFile(join(snapshotsDir, jpgFilename), imageData);
     
     // Create a simple static GIF from the JPG
     const ffmpegStaticGif = new Deno.Command('ffmpeg', {
         args: [
-            '-i', join(SNAPSHOTS_DIR, jpgFilename),
+            '-i', join(snapshotsDir, jpgFilename),
             '-vf', gifScaleFilter(),
             '-y',
-            join(SNAPSHOTS_DIR, gifFilename)
+            join(snapshotsDir, gifFilename)
         ],
         stderr: "piped"
     });
@@ -252,10 +243,10 @@ export async function getYouTubeThumbnail(videoId: string, timestamp: string): P
 }
 
 // Clean up old snapshots (keep last 100)
-async function cleanupOldSnapshots() {
+export async function cleanupOldSnapshots(snapshotsDir: string = SNAPSHOTS_DIR) {
     try {
         const files = [];
-        for await (const entry of Deno.readDir(SNAPSHOTS_DIR)) {
+        for await (const entry of Deno.readDir(snapshotsDir)) {
             if (entry.isFile && entry.name.startsWith('youtube-')) {
                 files.push(entry.name);
             }
@@ -266,15 +257,16 @@ async function cleanupOldSnapshots() {
         
         // Remove all but the latest 100 files
         for (const file of files.slice(100)) {
-            await Deno.remove(join(SNAPSHOTS_DIR, file));
+            await Deno.remove(join(snapshotsDir, file));
         }
     } catch (error: unknown) {
         console.error('Error cleaning up snapshots:', error);
     }
 }
 
-// Export the handler function to be used by the main server
-export async function handleYouTubeSnapshot(request: Request): Promise<Response> {
+// Export the handler function to be used by the main server.
+// `snapshotsDir` lets tests point it at a temporary directory.
+export async function handleYouTubeSnapshot(request: Request, snapshotsDir: string = SNAPSHOTS_DIR): Promise<Response> {
     const url = new URL(request.url);
     
     // Add new redirect endpoint
@@ -291,7 +283,7 @@ export async function handleYouTubeSnapshot(request: Request): Promise<Response>
         }
         
         try {
-            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl);
+            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl, snapshotsDir);
             const redirectUrl = `/youtube-snapshot/images/${format === 'jpg' ? jpgFilename : gifFilename}`;
             
             return new Response(null, {
@@ -321,7 +313,7 @@ export async function handleYouTubeSnapshot(request: Request): Promise<Response>
         }
         
         try {
-            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl);
+            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl, snapshotsDir);
             const jpgUrl = `${PUBLIC_URL}/youtube-snapshot/images/${jpgFilename}`;
             const gifUrl = `${PUBLIC_URL}/youtube-snapshot/images/${gifFilename}`;
             return new Response(JSON.stringify({ 
@@ -348,7 +340,7 @@ export async function handleYouTubeSnapshot(request: Request): Promise<Response>
     if (url.pathname.startsWith('/youtube-snapshot/images/')) {
         const filename = url.pathname.replace('/youtube-snapshot/images/', '');
         try {
-            const file = await Deno.readFile(join(SNAPSHOTS_DIR, filename));
+            const file = await Deno.readFile(join(snapshotsDir, filename));
             const contentType = filename.endsWith('.gif') ? 'image/gif' : 'image/jpeg';
             return new Response(file, {
                 headers: { 'Content-Type': contentType }
@@ -377,5 +369,24 @@ export async function handleYouTubeSnapshot(request: Request): Promise<Response>
     return new Response('Not found', { status: 404 });
 }
 
-// Run cleanup every hour
-setInterval(cleanupOldSnapshots, 60 * 60 * 1000); 
+// Create the snapshots directory and schedule the hourly cleanup. Called once
+// at startup by the server entry point (webcam-snapshot.ts) rather than at
+// import time, so that importing this module has no side effects.
+export async function initYouTubeSnapshots(): Promise<void> {
+    // Ensure snapshots directory exists
+    try {
+        await Deno.mkdir(SNAPSHOTS_DIR, { recursive: true });
+    } catch (error) {
+        if (!(error instanceof Deno.errors.AlreadyExists)) {
+            throw error;
+        }
+    }
+
+    // Run cleanup every hour
+    setInterval(() => cleanupOldSnapshots(), 60 * 60 * 1000);
+}
+
+// Keep the old behaviour when this file is run directly
+if (import.meta.main) {
+    await initYouTubeSnapshots();
+}
