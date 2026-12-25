@@ -3,6 +3,7 @@
 import { join } from "@std/path";
 import { handleYouTubeSnapshot, initYouTubeSnapshots } from "./youtube-snapshot.ts";
 import { GIF_CONFIG, gifFilterComplex } from "./gif-config.ts";
+import { getEgressProxy, isBlockedIpAddress, proxiedFfmpegOptions, resolvePublicAddress, toFfmpegUrl } from "./egress-proxy.ts";
 
 interface Console {
     log(...data: unknown[]): void;
@@ -107,6 +108,135 @@ export function createImageResponse(file: Uint8Array<ArrayBuffer>, filename: str
     });
 }
 
+const BLOCKED_HOST_SUFFIXES = [".localhost", ".local", ".localdomain", ".internal", ".home.arpa"];
+
+/**
+ * Validate the `url` given to the webcam routes before it reaches ffmpeg.
+ * Returns the normalised URL to use, or null when it must be refused: anything
+ * that is not http(s), URLs containing a login, and hosts that are literally loopback, private,
+ * link-local or `localhost`-style (including single-label names such as
+ * `redis`, which only resolve on an internal network).
+ *
+ * This looks at the URL as written only. What the name resolves to, and where
+ * redirects and playlist entries lead, is checked by `isPublicWebcamHost` and
+ * then enforced on every connection by the egress proxy ffmpeg runs behind.
+ */
+export function validateWebcamUrl(value: string): string | null {
+    let parsed: URL;
+    try {
+        parsed = new URL(value);
+    } catch {
+        return null;
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+    if (parsed.username || parsed.password) return null; // the egress proxy does not pass logins on
+
+    // The URL parser lower-cases the host and rewrites every IPv4 spelling
+    // (decimal, hex, octal, short forms) as a dotted quad.
+    // A trailing dot is dropped from the URL itself, not just for the checks.
+    if (parsed.hostname.endsWith(".")) parsed.hostname = parsed.hostname.slice(0, -1);
+    const host = parsed.hostname;
+    if (!host || host.endsWith(".")) return null;
+
+    if (host.startsWith("[")) {
+        return isBlockedIpAddress(host.slice(1, -1)) ? null : parsed.href;
+    }
+
+    if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host)) {
+        return isBlockedIpAddress(host) ? null : parsed.href;
+    }
+
+    if (!host.includes(".")) return null; // localhost and other single-label names
+    if (BLOCKED_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))) return null;
+
+    return parsed.href;
+}
+
+/**
+ * Does the host of an already validated webcam URL resolve only to public
+ * addresses? Lets the handler answer 400 up front; the egress proxy repeats
+ * the check on the connections ffmpeg actually makes.
+ */
+export async function isPublicWebcamHost(validatedUrl: string): Promise<boolean> {
+    const host = new URL(validatedUrl).hostname.replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    return await resolvePublicAddress(host) !== null;
+}
+
+const INVALID_WEBCAM_URL_MESSAGE = 'url must be an http or https URL with a public host and no username or password';
+
+// Protocols ffmpeg may use while reading the stream: plain HTTP only (`tcp`
+// carries it, `crypto` decrypts AES-encrypted HLS segments). ffmpeg sends that
+// HTTP to the egress proxy, which makes the real, checked connections and
+// speaks TLS on its behalf. Leaving out `https`, `tls`, `httpproxy` and `file`
+// means nothing a hostile URL, redirect or playlist names can make ffmpeg
+// connect anywhere by itself or read local files.
+export const FFMPEG_INPUT_PROTOCOL_WHITELIST = 'http,tcp,crypto';
+
+// Stream formats ffmpeg may detect: HLS, plus self-contained containers and
+// elementary streams. Formats that are lists of other URLs to open (other
+// than HLS) are left out, so the protocol rules above are the whole story.
+export const FFMPEG_INPUT_FORMAT_WHITELIST = [
+    'hls', 'mpegts', 'mov', 'aac', 'mp3', 'webvtt',       // HLS and what its segments contain
+    'mpeg', 'matroska', 'flv', 'live_flv', 'avi', 'ogg', 'asf',   // other containers
+    'mpjpeg', 'mjpeg', 'jpeg_pipe', 'png_pipe',           // MJPEG cameras and still images
+    'h264', 'hevc', 'mpegvideo',                          // raw video streams
+].join(',');
+
+export function buildCaptureFfmpegArgs(videoSrc: string, outputPath: string): string[] {
+    // https URLs are handed over in the plain-http form the egress proxy undoes
+    const input = toFfmpegUrl(videoSrc);
+    if (!input) throw new Error('Stream URL must be http or https');
+    return [
+        '-loglevel', 'info',
+        // Input options: they apply to the stream only
+        '-protocol_whitelist', FFMPEG_INPUT_PROTOCOL_WHITELIST,
+        '-format_whitelist', FFMPEG_INPUT_FORMAT_WHITELIST,
+        // 30 second network I/O timeout
+        '-rw_timeout', '30000000',
+        '-i', input,
+        '-t', String(GIF_CONFIG.duration),
+        '-c', 'copy',            // Copy codec, no re-encoding
+        '-fs', '200M',           // Stop if the segment grows far beyond a few seconds of video
+        '-y',
+        outputPath
+    ];
+}
+
+// Longest a single ffmpeg run may take before it is stopped
+const CAPTURE_TIMEOUT_MS = 60_000;
+
+/**
+ * Run a command, killing it once the deadline passes. ffmpeg's I/O timeout
+ * restarts on every read, so a slow source could otherwise hold it open for
+ * ever; SIGKILL because it can put off acting on SIGTERM.
+ */
+export async function runWithDeadline(command: Deno.Command, deadlineMs: number): Promise<{ success: boolean; stderr: string }> {
+    const child = command.spawn();
+    const timer = setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* already exited */ }
+    }, deadlineMs);
+    try {
+        const [status, stderr] = await Promise.all([child.status, new Response(child.stderr).text()]);
+        return { success: status.success, stderr };
+    } finally {
+        clearTimeout(timer);
+    }
+}
+
+// Filenames this service generates. Only these are listed on the homepage.
+const SNAPSHOT_TIMESTAMP = String.raw`\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z`;
+const WEBCAM_SNAPSHOT_FILENAME = new RegExp(`^snapshot-${SNAPSHOT_TIMESTAMP}\\.(jpg|gif)$`);
+const YOUTUBE_SNAPSHOT_FILENAME = new RegExp(`^youtube-[A-Za-z0-9_-]{11}-${SNAPSHOT_TIMESTAMP}\\.(jpg|gif)$`);
+
+export function escapeHtml(value: string): string {
+    return value
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
 // Get current working directory
 const CURRENT_DIR = Deno.cwd();
 // Create absolute path for snapshots
@@ -131,21 +261,18 @@ async function takeSnapshot(videoSrc: string, jpegWidth?: number, snapshotsPath:
     try {
         // Step 1: Capture video segment from HLS stream to a temp file
         console.log(`Downloading ${GIF_CONFIG.duration}s video segment from stream...`);
+        // The only ffmpeg run that reads from the network: every connection it
+        // makes goes through the address-checking proxy.
         const captureFfmpeg = new Deno.Command('ffmpeg', {
-            args: [
-                '-loglevel', 'info',
-                '-timeout', '30000000',  // 30 second timeout for connection
-                '-i', videoSrc,          // Use HLS URL directly
-                '-t', String(GIF_CONFIG.duration),
-                '-c', 'copy',            // Copy codec, no re-encoding
-                '-y',
-                tempVideoPath
-            ],
+            args: buildCaptureFfmpegArgs(videoSrc, tempVideoPath),
+            ...proxiedFfmpegOptions(getEgressProxy().url),
+            stdin: "null",
+            stdout: "null",
             stderr: "piped"
         });
 
-        const captureResult = await captureFfmpeg.output();
-        const captureStderr = new TextDecoder().decode(captureResult.stderr);
+        const captureResult = await runWithDeadline(captureFfmpeg, CAPTURE_TIMEOUT_MS);
+        const captureStderr = captureResult.stderr;
         if (!captureResult.success) {
             console.error('FFmpeg capture error:', captureStderr);
             throw new Error('Failed to capture video segment from stream');
@@ -156,6 +283,8 @@ async function takeSnapshot(videoSrc: string, jpegWidth?: number, snapshotsPath:
         console.log('Extracting JPG from captured segment...');
         const jpgFfmpeg = new Deno.Command('ffmpeg', {
             args: buildJpegFfmpegArgs(tempVideoPath, jpgPath, jpegWidth),
+            stdin: "null",
+            stdout: "null",
             stderr: "piped"
         });
 
@@ -169,24 +298,24 @@ async function takeSnapshot(videoSrc: string, jpegWidth?: number, snapshotsPath:
                 '-y',
                 gifPath
             ],
+            stdin: "null",
+            stdout: "null",
             stderr: "piped"
         });
 
         // Run JPG and GIF extraction in parallel (both read from local file)
         const [jpgResult, gifResult] = await Promise.all([
-            jpgFfmpeg.output(),
-            gifFfmpeg.output()
+            runWithDeadline(jpgFfmpeg, CAPTURE_TIMEOUT_MS),
+            runWithDeadline(gifFfmpeg, CAPTURE_TIMEOUT_MS)
         ]);
 
         if (!jpgResult.success) {
-            const jpgError = new TextDecoder().decode(jpgResult.stderr);
-            console.error('FFmpeg JPG error:', jpgError);
+            console.error('FFmpeg JPG error:', jpgResult.stderr);
             throw new Error('Failed to extract JPG snapshot');
         }
 
         if (!gifResult.success) {
-            const gifError = new TextDecoder().decode(gifResult.stderr);
-            console.error('FFmpeg GIF error:', gifError);
+            console.error('FFmpeg GIF error:', gifResult.stderr);
             throw new Error('Failed to generate GIF snapshot');
         }
 
@@ -282,7 +411,7 @@ async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH, youtub
     // Read webcam snapshots
     try {
         for await (const entry of Deno.readDir(snapshotsPath)) {
-            if (!entry.isFile || !entry.name.startsWith('snapshot-') || entry.name.startsWith('temp-')) continue;
+            if (!entry.isFile || !WEBCAM_SNAPSHOT_FILENAME.test(entry.name)) continue;
             const base = entry.name.replace(/\.(jpg|gif)$/, '');
             if (entry.name.endsWith('.jpg')) jpgs.set(base, `/images/${entry.name}`);
             if (entry.name.endsWith('.gif')) gifs.set(base, `/images/${entry.name}`);
@@ -292,7 +421,7 @@ async function getRecentSnapshots(snapshotsPath: string = SNAPSHOTS_PATH, youtub
     // Read YouTube snapshots
     try {
         for await (const entry of Deno.readDir(youtubeSnapshotsDir)) {
-            if (!entry.isFile || !entry.name.startsWith('youtube-') || entry.name.startsWith('temp')) continue;
+            if (!entry.isFile || !YOUTUBE_SNAPSHOT_FILENAME.test(entry.name)) continue;
             const base = entry.name.replace(/\.(jpg|gif)$/, '');
             if (entry.name.endsWith('.jpg')) jpgs.set(base, `/youtube-snapshot/images/${entry.name}`);
             if (entry.name.endsWith('.gif')) gifs.set(base, `/youtube-snapshot/images/${entry.name}`);
@@ -351,8 +480,13 @@ export async function handleWebcamRequest(
             return addCorsHeaders(new Response('Width must be an integer between 16 and 1920', { status: 400 }), request);
         }
 
+        const safeVideoSrc = validateWebcamUrl(videoSrc);
+        if (!safeVideoSrc || !await isPublicWebcamHost(safeVideoSrc)) {
+            return addCorsHeaders(new Response(INVALID_WEBCAM_URL_MESSAGE, { status: 400 }), request);
+        }
+
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth, snapshotsPath);
+            const { jpgFilename, gifFilename } = await takeSnapshot(safeVideoSrc, jpegWidth, snapshotsPath);
             const redirectUrl = `/images/${format === 'jpg' ? jpgFilename : gifFilename}`;
 
             return addCorsHeaders(new Response(null, {
@@ -386,8 +520,13 @@ export async function handleWebcamRequest(
             return addCorsHeaders(new Response('Width must be an integer between 16 and 1920', { status: 400 }), request);
         }
 
+        const safeVideoSrc = validateWebcamUrl(videoSrc);
+        if (!safeVideoSrc || !await isPublicWebcamHost(safeVideoSrc)) {
+            return addCorsHeaders(new Response(INVALID_WEBCAM_URL_MESSAGE, { status: 400 }), request);
+        }
+
         try {
-            const { jpgFilename, gifFilename } = await takeSnapshot(videoSrc, jpegWidth, snapshotsPath);
+            const { jpgFilename, gifFilename } = await takeSnapshot(safeVideoSrc, jpegWidth, snapshotsPath);
             const jpgUrl = `${PUBLIC_URL}/images/${jpgFilename}`;
             const gifUrl = `${PUBLIC_URL}/images/${gifFilename}`;
             return addCorsHeaders(new Response(JSON.stringify({
@@ -424,7 +563,7 @@ export async function handleWebcamRequest(
     // Default route - HTML homepage with recent snapshots
     const snapshots = await getRecentSnapshots(snapshotsPath, youtubeSnapshotsDir);
     const tiles = snapshots.map(s =>
-        `<div class="tile"><img src="${s.jpgUrl}" loading="lazy" alt="${s.name}" data-gif="${s.gifUrl}"></div>`
+        `<div class="tile"><img src="${escapeHtml(s.jpgUrl)}" loading="lazy" alt="${escapeHtml(s.name)}" data-gif="${escapeHtml(s.gifUrl)}"></div>`
     ).join('');
 
     const html = `<!DOCTYPE html>

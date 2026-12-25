@@ -14,4 +14,12 @@ jobs:
       - uses: denoland/setup-deno@v2
         with:
           deno-version: v2.9.8
+      # egress-proxy.test.ts checks the behaviour of a real ffmpeg
+      - name: Install ffmpeg
+        run: |
+          curl -fsSL https://github.com/BtbN/FFmpeg-Builds/releases/download/autobuild-2026-09-30-13-08/ffmpeg-n9.0.2-17-g2a571b6068-linux64-gpl-9.0.tar.xz -o /tmp/ffmpeg.tar.xz
+          echo "68ee646831adaae2495618346f3bba94ff207ff83bbd34d643e7004730d66269  /tmp/ffmpeg.tar.xz" | sha256sum -c -
+          tar -xJf /tmp/ffmpeg.tar.xz -C /tmp
+          sudo install -m 0755 /tmp/ffmpeg-n9.0.2-17-g2a571b6068-linux64-gpl-9.0/bin/ffmpeg /tmp/ffmpeg-n9.0.2-17-g2a571b6068-linux64-gpl-9.0/bin/ffprobe /usr/local/bin/
+          ffmpeg -version | head -n 1
       - run: deno task test
