@@ -56,6 +56,15 @@ The server will listen on PORT and create these folders if they don’t exist:
 	- GET `/youtube-snapshot/redirect?url=<url>&format=jpg|gif` → 302
 	- Static: GET `/youtube-snapshot/images/<filename>`
 
+### Which URLs are accepted
+
+The `url` parameter is validated, and anything else gets a `400`:
+
+- Webcam routes take `http` or `https` URLs on a public host, without a username or password. Other schemes (such as `rtsp`), and loopback, private, link-local, `.local` and single-label hosts, are refused. So is a public name that resolves to one of those addresses. Cameras on your own LAN cannot be used. A stream that redirects to such an address fails with a `500`.
+- YouTube routes take `youtube.com/watch?v=<id>`, `youtube.com/embed/<id>`, `youtube-nocookie.com/embed/<id>` and `youtu.be/<id>` links.
+
+ffmpeg never connects to the network itself. It reads the stream through a local proxy ([egress-proxy.ts](egress-proxy.ts)) that checks every address it connects to.
+
 Example (webcam/HLS):
 
 ```text

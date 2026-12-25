@@ -14,28 +14,85 @@ const PUBLIC_URL = Deno.env.get("PUBLIC_URL") || `http://localhost:${PORT}`;
 const SNAPSHOTS_DIR = "youtube-snapshots";
 const YT_COOKIES_FILE = Deno.env.get("YT_COOKIES_FILE") || "";
 
-// Function to extract video ID from YouTube URL
-export function extractYouTubeVideoId(url: string): string | null {
-    const patterns = [
-        /(?:youtube\.com\/watch\?v=|youtu\.be\/)([^&\n?#]+)/,
-        /youtube\.com\/embed\/([^&\n?#]+)/,
-    ];
+// YouTube video ids are exactly 11 characters from the URL-safe base64 alphabet.
+// Everything that reaches yt-dlp, a filename or a thumbnail URL must match this.
+const YOUTUBE_VIDEO_ID = /^[A-Za-z0-9_-]{11}$/;
 
-    for (const pattern of patterns) {
-        const match = url.match(pattern);
-        if (match) return match[1];
+// Exact hostnames accepted as YouTube. The URL parser lower-cases the host.
+const YOUTUBE_WATCH_HOSTS = new Set([
+    "youtube.com",
+    "www.youtube.com",
+    "m.youtube.com",
+    "music.youtube.com",
+]);
+const YOUTUBE_SHORT_HOSTS = new Set(["youtu.be"]);
+const YOUTUBE_EMBED_ONLY_HOSTS = new Set([
+    "youtube-nocookie.com",
+    "www.youtube-nocookie.com",
+]);
+
+export function isValidYouTubeVideoId(id: string): boolean {
+    return YOUTUBE_VIDEO_ID.test(id);
+}
+
+// Function to extract video ID from YouTube URL.
+//
+// The URL is parsed rather than pattern-matched, so the host must be exactly a
+// YouTube hostname and the id must be a well-formed 11-character id. Returns
+// null for anything else. Accepted shapes:
+//   https://(www.|m.|music.)youtube.com/watch?v=ID
+//   https://(www.|m.|music.)youtube.com/embed/ID
+//   https://(www.)youtube-nocookie.com/embed/ID
+//   https://youtu.be/ID
+// The scheme may be omitted (youtu.be/ID), as it could be before.
+export function extractYouTubeVideoId(url: string): string | null {
+    let parsed: URL;
+    try {
+        parsed = new URL(url);
+    } catch {
+        // No scheme: "youtu.be/ID" and "www.youtube.com/watch?v=ID" were
+        // accepted before, so retry as https. The result is still parsed and
+        // checked below, and only the id is ever used.
+        try {
+            parsed = new URL(`https://${url}`);
+        } catch {
+            return null;
+        }
     }
-    return null;
+
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+
+    const host = parsed.hostname;
+    let id: string | null = null;
+
+    if (YOUTUBE_SHORT_HOSTS.has(host)) {
+        id = parsed.pathname.match(/^\/([^/]+)\/?$/)?.[1] ?? null;
+    } else if (YOUTUBE_WATCH_HOSTS.has(host) || YOUTUBE_EMBED_ONLY_HOSTS.has(host)) {
+        const embed = parsed.pathname.match(/^\/embed\/([^/]+)\/?$/);
+        if (embed) {
+            id = embed[1];
+        } else if (YOUTUBE_WATCH_HOSTS.has(host) && /^\/watch\/?$/.test(parsed.pathname)) {
+            id = parsed.searchParams.get("v");
+        }
+    }
+
+    return id !== null && isValidYouTubeVideoId(id) ? id : null;
+}
+
+// The only URL ever handed to yt-dlp: rebuilt from a validated id, never the
+// caller's string.
+export function canonicalYouTubeUrl(videoId: string): string {
+    if (!isValidYouTubeVideoId(videoId)) {
+        throw new Error('Invalid YouTube video id');
+    }
+    return `https://www.youtube.com/watch?v=${videoId}`;
 }
 
 // Function to take snapshot from YouTube stream
-async function takeYouTubeSnapshot(videoUrl: string, snapshotsDir: string = SNAPSHOTS_DIR): Promise<{jpgFilename: string, gifFilename: string}> {
+// Takes an already validated video id, not a URL.
+async function takeYouTubeSnapshot(videoId: string, snapshotsDir: string = SNAPSHOTS_DIR): Promise<{jpgFilename: string, gifFilename: string}> {
+    const videoUrl = canonicalYouTubeUrl(videoId);
     console.log('Processing YouTube video:', videoUrl);
-    
-    const videoId = extractYouTubeVideoId(videoUrl);
-    if (!videoId) {
-        throw new Error('Invalid YouTube URL');
-    }
     
     // Create timestamp for filenames
     const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
@@ -84,7 +141,8 @@ async function takeYouTubeSnapshot(videoUrl: string, snapshotsDir: string = SNAP
             }
         }
 
-        ytdlpArgs.push(videoUrl);
+        // "--" ends option parsing, so the URL can never be read as an option
+        ytdlpArgs.push('--', videoUrl);
 
         const ytdlp = new Deno.Command('yt-dlp', {
             args: ytdlpArgs,
@@ -173,6 +231,11 @@ async function takeYouTubeSnapshot(videoUrl: string, snapshotsDir: string = SNAP
 
 // Function to get YouTube thumbnail as fallback (exported for testing)
 export async function getYouTubeThumbnail(videoId: string, timestamp: string, snapshotsDir: string = SNAPSHOTS_DIR): Promise<{jpgFilename: string, gifFilename: string}> {
+    // The id goes into a fetched URL and into filenames
+    if (!isValidYouTubeVideoId(videoId)) {
+        throw new Error('Invalid YouTube video id');
+    }
+
     // Use live thumbnail URL which updates more frequently
     const thumbnailUrl = `https://img.youtube.com/vi/${videoId}/live.jpg`;
     const fallbackThumbnailUrl = `https://img.youtube.com/vi/${videoId}/maxresdefault.jpg`;
@@ -281,9 +344,14 @@ export async function handleYouTubeSnapshot(request: Request, snapshotsDir: stri
         if (format !== 'jpg' && format !== 'gif') {
             return new Response('Format must be either jpg or gif', { status: 400 });
         }
+
+        const videoId = extractYouTubeVideoId(videoUrl);
+        if (!videoId) {
+            return new Response('Invalid YouTube URL', { status: 400 });
+        }
         
         try {
-            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl, snapshotsDir);
+            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoId, snapshotsDir);
             const redirectUrl = `/youtube-snapshot/images/${format === 'jpg' ? jpgFilename : gifFilename}`;
             
             return new Response(null, {
@@ -311,9 +379,14 @@ export async function handleYouTubeSnapshot(request: Request, snapshotsDir: stri
         if (!videoUrl) {
             return new Response('Missing url parameter', { status: 400 });
         }
+
+        const videoId = extractYouTubeVideoId(videoUrl);
+        if (!videoId) {
+            return new Response('Invalid YouTube URL', { status: 400 });
+        }
         
         try {
-            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoUrl, snapshotsDir);
+            const { jpgFilename, gifFilename } = await takeYouTubeSnapshot(videoId, snapshotsDir);
             const jpgUrl = `${PUBLIC_URL}/youtube-snapshot/images/${jpgFilename}`;
             const gifUrl = `${PUBLIC_URL}/youtube-snapshot/images/${gifFilename}`;
             return new Response(JSON.stringify({ 

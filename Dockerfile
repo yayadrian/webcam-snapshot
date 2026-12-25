@@ -48,6 +48,7 @@ COPY deno.json .
 COPY webcam-snapshot.ts .
 COPY youtube-snapshot.ts .
 COPY gif-config.ts .
+COPY egress-proxy.ts .
 COPY import_map.json .
 COPY deno.lock .
 
